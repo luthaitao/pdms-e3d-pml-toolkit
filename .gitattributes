@@ -1,0 +1,16 @@
+# 统一行尾，避免 Windows 上提交后 clone 到 Linux 全文件显示已修改
+* text=auto eol=lf
+
+*.pmlfnc text eol=lf
+*.pmlmac text eol=lf
+*.pmlobj text eol=lf
+*.pmlfrm text eol=lf
+*.pmlcmd text eol=lf
+*.csv    text eol=lf
+*.py     text eol=lf
+*.md     text eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary

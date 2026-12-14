@@ -1,0 +1,280 @@
+----------------------------------------------------------------------
+--
+-- File:    CreateEllipsoidalHead.pmlfnc
+-- Purpose: 创建一个椭圆封头（2:1 椭圆封头，含可选直边段）
+--
+--   【核心事实】E3D/PDMS 里没有独立的 "椭圆封头" 元素类型。
+--   椭圆封头 = DISH primitive，靠 radius(corner / knuckle radius) 控制截面形状：
+--        radius = 0  → 球冠截面（spherical section dish）
+--        radius > 0  → 椭圆截面（ellipsoidal section dish）
+--   出处：官方 CSRM 7.08.17 "Dish (SDSH)" 原文：
+--        "If PRAD=0 a spherical section dish is drawn,
+--         if PRAD>0 an ellipsoidal section dish is drawn."
+--   （PRAD = corner radius，即 Design 库 DISH 元素的 radius 属性）
+--
+-- DB 结构：
+--   EQUI / SUBE / PTRA / STRU                (owner)
+--   ├─ DISH   <封头曲面>   position / orientation / diameter / height / radius
+--   └─ CYLI   <直边段>     position / orientation / diameter / height
+--
+-- 几何约定（出处：DMRM 5.05.421 Dish Element）：
+--   元素原点 P0 = 底面(基圆)中心
+--   局部 Z 轴   = 底面法线，指向封头拱出的一侧
+--   P1 = 顶点（沿 Z+ 距原点 = height）
+--   P2 = 底面中心（Z- 侧）
+--
+-- Usage:   1) 本文件放进 PMLLIB 搜索路径（建议 <module>\functions\）
+--          2) 命令行:  pml rehash        （必要时先删 pml.index 再 rehash）
+--          3) 命令行:  $M CreateEllipsoidalHead
+--          4) 把 CE 导航到一台 EQUI（或 SUBE），再执行:
+--             !!CreateEllipsoidalHead()
+--             或直接带参数: !dbRef = !!EllipHead(2000mm, 250mm, 500mm,
+--                                                40mm, 'E0 N0 U0 WRT OWNER', 'U')
+--
+-- 参数速查（对应 GB/T 25198 椭圆形封头）：
+--   baseDiameter   基圆直径。EHA 型按内径 Di，EHB 型按外径 Do
+--   curvedHeight   曲面高度 hi。标准 2:1 椭圆封头 hi = Di/4（本脚本传 0 即自动取 /4）
+--   cornerRadius   折边半径 r。必须 > 0，否则退化成球冠而不是椭圆封头
+--   straightFlange 直边段高度 h。GB/T 25198 表 A.1 取 25 或 40（以标准原文为准）；
+--                  传 0 表示不建直边段（只建曲面）
+--
+-- 参考出处（PMLLIB 官方源码）：
+--   design\forms\genprimitives.pmlfrm        .createDish() → !!ce.diameter / radius / height
+--                                            .createPrimitive() → 标准 handle/elsehandle 错误处理
+--   design\forms\equimportmanager.pmlfrm     NEW CYLI ... END 块 + ORIENTATION 用法
+--   common\objects\edgdish.pmlobj            Dish 的 p-point 定义
+--   structural\objects\strSctnGensec.pmlobj  object ORIENTATION(!oriString) 变量传参
+--   slh\forms\aslfrungladderbuilder.pmlfrm   object POSITION(|X $!posX|) 插值写法
+--
+-- 提醒: 建完请校核模型再 savework；主入口已加 UNDOABLE 标记，可一次性撤销。
+--
+----------------------------------------------------------------------
+
+
+--=====================================================================
+-- 辅助 1：方向别名 → ORIENTATION 对象
+--   输入 'U'(上) 'D'(下) 'E'(东) 'W'(西) 'N'(北) 'S'(南)
+--   注意：ORIENTATION 必须给出两个轴，且与世界系成右手系。
+--         世界系满足 E×N=U、N×U=E、U×E=N，下表六组均已验证为右手系。
+--=====================================================================
+define function !!EllipHeadOrientation(!axis is STRING) is ORIENTATION
+
+  if (!axis.inset('U', 'u')) then
+    return object ORIENTATION('Z IS U AND Y IS N')
+  elseif (!axis.inset('D', 'd')) then
+    return object ORIENTATION('Z IS D AND Y IS N')
+  elseif (!axis.inset('E', 'e')) then
+    return object ORIENTATION('Z IS E AND Y IS U')
+  elseif (!axis.inset('W', 'w')) then
+    return object ORIENTATION('Z IS W AND Y IS U')
+  elseif (!axis.inset('N', 'n')) then
+    return object ORIENTATION('Z IS N AND Y IS U')
+  elseif (!axis.inset('S', 's')) then
+    return object ORIENTATION('Z IS S AND Y IS U')
+  endif
+
+  -- 未识别 → 默认朝上
+  return object ORIENTATION('Z IS U AND Y IS N')
+
+endfunction
+
+
+--=====================================================================
+-- 辅助 2：方向取反（给直边段用；直边段沿封头反方向延伸）
+--=====================================================================
+define function !!EllipHeadReverse(!axis is STRING) is STRING
+
+  if (!axis.inset('U', 'u')) then
+    return 'D'
+  elseif (!axis.inset('D', 'd')) then
+    return 'U'
+  elseif (!axis.inset('E', 'e')) then
+    return 'W'
+  elseif (!axis.inset('W', 'w')) then
+    return 'E'
+  elseif (!axis.inset('N', 'n')) then
+    return 'S'
+  elseif (!axis.inset('S', 's')) then
+    return 'N'
+  endif
+
+  return 'D'
+
+endfunction
+
+
+--=====================================================================
+-- 核心：在 CE（owner）下创建一个椭圆封头
+--
+--   !baseDiameter    基圆直径（长度）
+--   !cornerRadius    折边半径（长度，必须 > 0）
+--   !curvedHeight    曲面高度（长度；传 0 → 自动按 baseDiameter/4）
+--   !straightFlange  直边段高度（长度；传 0 → 不建直边段）
+--   !positionText    基圆中心位置，相对 owner，如 'E0 N0 U0 WRT OWNER'
+--   !axis            拱出方向 'U'/'D'/'E'/'W'/'N'/'S'
+--
+--   返回：封头曲面 DISH 的 DBREF；失败返回空 DBREF
+--=====================================================================
+define function !!EllipHead(!baseDiameter is REAL,
+                            !cornerRadius is REAL,
+                            !curvedHeight is REAL,
+                            !straightFlange is REAL,
+                            !positionText is STRING,
+                            !axis is STRING) is DBREF
+
+  !nullRef = object DBREF()
+
+  ------------------------------------------------------------------
+  -- 0. 入参检查
+  ------------------------------------------------------------------
+  if (!baseDiameter.leq(0)) then
+    !!alert.error('椭圆封头：基圆直径必须大于 0。')
+    return !nullRef
+  endif
+
+  if (!cornerRadius.leq(0)) then
+    !!alert.error('椭圆封头：折边半径必须大于 0（= 0 时 DISH 会变成球冠，不是椭圆封头）。')
+    return !nullRef
+  endif
+
+  if (!curvedHeight.leq(0)) then
+    -- 标准 2:1 椭圆封头：曲面高度 = 基圆直径 / 4
+    !curvedHeight = !baseDiameter / 4
+  endif
+
+  ------------------------------------------------------------------
+  -- 1. owner 层次检查
+  ------------------------------------------------------------------
+  !ownerType = !!ce.type
+  if (!ownerType.inset('EQUI', 'SUBE', 'PTRA', 'STRU').not()) then
+    !!alert.error(|当前 CE 是 $!ownerType，封头只能建在 EQUI / SUBE 之下。|)
+    return !nullRef
+  endif
+
+  !owner = !!ce
+  !ori   = !!EllipHeadOrientation(!axis)
+
+  ------------------------------------------------------------------
+  -- 2. 封头曲面：DISH
+  --    错误处理照抄 AVEVA 自己的 createPrimitive()：
+  --    handle (41,8) → 当前层次不允许；elsehandle (2,502) → DACS 错误
+  ------------------------------------------------------------------
+  NEW DISH
+  handle (41,8)
+    !errText = !!error.text
+    !!alert.error(|当前层次不允许创建 DISH: $!errText|)
+    return !nullRef
+  elsehandle (2,502)
+    !errText = !!error.text
+    !!alert.error(|创建 DISH 失败（DACS 错误）: $!errText|)
+    return !nullRef
+  elsehandle ANY
+    !errText = !!error.text
+    !!alert.error(|创建 DISH 失败: $!errText|)
+    return !nullRef
+  endhandle
+
+  !head = !!ce
+
+  handle ANY
+    !head.position    = object POSITION(!positionText)
+    !head.orientation = !ori
+    !head.diameter    = !baseDiameter
+    !head.height      = !curvedHeight
+    !head.radius      = !cornerRadius
+    !head.description = |Ellipsoidal head: D=$!baseDiameter hi=$!curvedHeight r=$!cornerRadius|
+  endhandle
+
+  ------------------------------------------------------------------
+  -- 3. 直边段（可选）：同直径的一段圆柱，从基圆沿封头反方向延伸
+  --    做法：位置仍放在基圆中心，但把 orientation 的 Z 轴取反，
+  --          CYLI 便从基圆向封头内侧长出 !straightFlange
+  ------------------------------------------------------------------
+  if (!straightFlange.gt(0)) then
+
+    !!ce    = !owner
+    !revAx  = !!EllipHeadReverse(!axis)
+    !flOK   = true
+
+    NEW CYLI
+    handle (41,8)
+      !errText = !!error.text
+      !flOK    = false
+      !!alert.warning(|直边段创建失败（层次不允许），已跳过: $!errText|)
+    elsehandle ANY
+      !errText = !!error.text
+      !flOK    = false
+      !!alert.warning(|直边段创建失败，已跳过: $!errText|)
+    endhandle
+
+    if (!flOK) then
+      !!ce = !head
+    else
+      !flange = !!ce
+      handle ANY
+        !flange.position    = object POSITION(!positionText)
+        !flange.orientation = !!EllipHeadOrientation(!revAx)
+        !flange.diameter    = !baseDiameter
+        !flange.height      = !straightFlange
+        !flange.description = |Straight flange of ellipsoidal head, h=$!straightFlange|
+      endhandle
+      !!ce = !head
+    endif
+
+  endif
+
+  ------------------------------------------------------------------
+  -- 4. 收尾：CE 停在封头曲面上，返回其 DBREF
+  ------------------------------------------------------------------
+  !!ce = !head
+  return !head
+
+endfunction
+
+
+--=====================================================================
+-- 主入口：参数集中在这里，按项目标准改这一段即可
+--=====================================================================
+define function !!CreateEllipsoidalHead() is BOOLEAN
+
+  ------------------------------------------------------------------
+  -- 1. 参数
+  ------------------------------------------------------------------
+  !baseDiameter   = 2000mm    -- 基圆直径（EHA 用内径 Di；EHB 用外径 Do）
+  !straightFlange = 40mm      -- 直边段高（GB/T 25198 常取 25 或 40；0 = 不建）
+  !cornerRadius   = 250mm     -- 折边半径，必须 > 0
+  !curvedHeight   = 0mm       -- 0 = 自动取 baseDiameter/4（标准 2:1）
+  !axis           = 'U'       -- 拱出方向：立式罐顶封头 U，底封头 D
+  !positionText   = 'E0 N0 U0 WRT OWNER'   -- 基圆中心，相对 owner
+
+  ------------------------------------------------------------------
+  -- 2. 层次检查
+  ------------------------------------------------------------------
+  !ownerType = !!ce.type
+  if (!ownerType.inset('EQUI', 'SUBE').not()) then
+    !!alert.error(|当前 CE 是 $!ownerType，请先导航到一台 EQUI 或 SUBE。|)
+    return false
+  endif
+
+  ------------------------------------------------------------------
+  -- 3. UNDO 标记
+  ------------------------------------------------------------------
+  !undo = object UNDOABLE()
+  !undo.description('Create Ellipsoidal Head on ' & !!ce.name)
+  !undo.add()
+
+  ------------------------------------------------------------------
+  -- 4. 建封头
+  ------------------------------------------------------------------
+  !head = !!EllipHead(!baseDiameter, !cornerRadius, !curvedHeight,
+                     !straightFlange, !positionText, !axis)
+
+  if (!head.isNull()) then
+    !!alert.error('椭圆封头创建失败，请查看错误提示。')
+    return false
+  endif
+
+  !!alert.info(|椭圆封头创建完成：D=$!baseDiameter hi=$!head.height r=$!cornerRadius|)
+  return true
+
+endfunction

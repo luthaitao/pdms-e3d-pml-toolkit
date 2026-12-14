@@ -1,0 +1,160 @@
+----------------------------------------------------------------------
+--
+-- File:    native-access.pmlmac
+-- Type:    Command-level macro (命令级输入 / 导入宏)
+-- Module:  design + structural
+--
+-- 用途: 用「原生 Access 元素」一次性建出 设备 + 平台 + 护栏 + 直梯 + 护笼，
+--       不依赖 SLH 标准库、不依赖 Assembly 拷贝，裸装 E3D 也可执行。
+--
+-- 上下文: 本文件按【命令级输入】(Command/Form Input) 书写 —— 零容错语句：
+--         没有 ONERROR / GOLABEL / handle / write / 块状 if。
+--         原因: 命令级输入不支持宏级错误处理，写了会报
+--               (46,80) PML: Invalid syntax in the current context
+--         如果需要容错版，请改用 INPUT BEGIN..END 宏骨架（见 macro-authoring.md）。
+--
+-- 前提:   CE 必须是 ZONE 或 SITE（EQUIPMENT 与 STRUCTURE 的合法父级）。
+--         设备与梯子平台【不能互为父子】，因此分两个顶层元素，同挂一个 ZONE。
+--
+-- 坐标:   全部 WRT WORLD，单位 mm。罐中心 E0 N0，罐底 U0。
+--
+-- 交付前: grep -n "//" 本文件        应无命中
+--         NEW 与 END 数量相等（本文件不用根元素收口）
+--         python ../scripts/pml_lint.py --context command native-access.pmlmac
+--
+----------------------------------------------------------------------
+
+-- 变量：命令级输入唯一允许的形态是「数组元素赋值」，且必须写在 $S- 之前。
+-- 一个数组元素 = 一道横杆（[1] 必须是最高那道扶手）。
+!railH[1] = 1100mm
+!railH[2] = 500mm
+
+$S-
+UNITS mm DISTANCE
+UNITS mm BORE
+
+-- ==================== 1. 设备本体（父 = ZONE） ====================
+NEW EQUIPMENT
+NAME /T-101
+!!ce.description = 'Vertical tank D4000 x H8000 (demo)'
+!!ce.position = object POSITION('E0 N0 U0 WRT WORLD')
+
+  -- 薄壁筒体：正基本体 + 负基本体成对，同 POS / 同 ORI / 同 HEIG。
+  -- 本 SUBEQUIPMENT 内只有这一对，所以负体不会误伤其他构件；
+  -- 若同层还有别的构件，负体必须单独放进自己的 SUBEQUIPMENT。
+  NEW SUBEQUIPMENT
+  NAME /T-101-SHELL
+  !!ce.position = object POSITION('E0 N0 U0 WRT WORLD')
+
+    NEW CYLI
+    !!ce.position = object POSITION('E0 N0 U5000 WRT WORLD')
+    !!ce.orientation = object ORIENTATION('Z IS U')
+    !!ce.diameter = 4000mm
+    !!ce.height = 8000mm
+    END
+
+    NEW NCYL
+    !!ce.position = object POSITION('E0 N0 U5000 WRT WORLD')
+    !!ce.orientation = object ORIENTATION('Z IS U')
+    !!ce.diameter = 3984mm
+    !!ce.height = 8000mm
+    END
+
+  END
+END
+
+-- ==================== 2. 梯子平台（父 = 同一个 ZONE，与设备同级） ====================
+NEW STRUCTURE
+NAME /T-101-ACC
+!!ce.description = 'Access steel for T-101'
+!!ce.position = object POSITION('E0 N0 U0 WRT WORLD')
+
+  -- 2.1 操作平台（合法父：仅 STRUCTURE；position = 板面标高）
+  --     矩形甲板贴着罐壁东侧，外边界由自己的 RPATH 定义 —— 不跨越罐体，
+  --     因此不需要 PLFEAT/PLOPEN 内边界（整圆平台才需要）。
+  NEW PLTFRM
+  NAME /T-101-ACC-P1
+  !!ce.position = object POSITION('E0 N0 U4500 WRT WORLD')
+  !!ce.orientation = object ORIENTATION('Z IS U')
+  !!ce.thickn = 8mm
+  !!ce.headroom = 2200mm
+  !!ce.closeFlag = true
+    NEW RPATH
+      NEW POINTR
+      !!ce.position = object POSITION('E2000 N-1500 U4500 WRT WORLD')
+      END
+      NEW POINTR
+      !!ce.position = object POSITION('E4400 N-1500 U4500 WRT WORLD')
+      END
+      NEW POINTR
+      !!ce.position = object POSITION('E4400 N1500 U4500 WRT WORLD')
+      END
+      NEW POINTR
+      !!ce.position = object POSITION('E2000 N1500 U4500 WRT WORLD')
+      END
+    END
+  RULE REXE
+  END
+
+  -- 2.2 平台护栏（合法父：PLTFRM；开放路径 → closeFlag false，末点不重复）
+  --     railHeight 是数组，决定出几道横杆；不给 = 一根横杆都没有。
+  NEW HANDRA
+  NAME /T-101-ACC-H1
+  !!ce.position = object POSITION('E2000 N-1500 U4500 WRT WORLD')
+  !!ce.orientation = object ORIENTATION('Z IS U')
+  !!ce.railHeight = !railH
+  !!ce.postSpacing = 1000mm
+  !!ce.closeFlag = false
+    NEW RPATH
+      NEW POINTR
+      !!ce.position = object POSITION('E2000 N-1500 U4500 WRT WORLD')
+      END
+      NEW POINTR
+      !!ce.position = object POSITION('E4400 N-1500 U4500 WRT WORLD')
+      END
+      NEW POINTR
+      !!ce.position = object POSITION('E4400 N1500 U4500 WRT WORLD')
+      END
+      NEW POINTR
+      !!ce.position = object POSITION('E2000 N1500 U4500 WRT WORLD')
+      END
+    END
+  RULE REXE
+  END
+
+  -- 2.3 直梯（合法父：STRUCTURE；position = 主梯梁顶 = 上层平台面）
+  --     朝向: ldrDirection 必须【指向设备壁】（= 梯子所在方位角 + 180°），
+  --           否则护笼会朝里拱、埋进罐壁；ORI 与 ldrDirection 用同一串方向。
+  --     高度: height = Upper - Lower，不要自己加"底延距"。
+  NEW RLADDR
+  NAME /T-101-ACC-L1
+  !!ce.position = object POSITION('E4400 N0 U4500 WRT WORLD')
+  ORI Y is W and Z is U
+  !!ce.ldrDirection = object DIRECTION('W')
+  !!ce.height = 4500mm
+  !!ce.width = 500mm
+  !!ce.lPitch = 90deg
+  !!ce.rungSpacing = 300mm
+  !!ce.headroom = 2200mm
+  !!ce.exHeight = 1350mm
+  !!ce.footRoom = 0mm
+  !!ce.obsWidth = 700mm
+  !!ce.obsDepth = 700mm
+
+    -- 2.4 护笼（合法父：仅 RLADDR）
+    NEW RLCAGE
+    !!ce.width = 700mm
+    !!ce.depth = 700mm
+    !!ce.hoopSpacing = 900mm
+    END
+
+  RULE REXE
+  END
+
+END
+
+$S+
+
+-- 收尾: CE 回到 ZONE（EXIT 会自动上弹，但显式 END 已在上面完成）
+-- 检查项: ① 平台是否贴在罐壁外侧  ② 护栏横杆道数  ③ 护笼是否朝外拱
+--         ④ 梯梁底是否与地面齐平（U0）

@@ -1,0 +1,872 @@
+-- =====================================================================
+-- 【审查案例文件】本文件是某项目的真实脚本，为演示审查方法而**保留原始缺陷**。
+--   已确认的问题清单与改法见 references/review-playbook.md 案例 2；
+--   直接当模板抄用会继承这些缺陷（尤其 ldrDirection / footRoom / height 三处）。
+-- =====================================================================
+----------------------------------------------------------------------
+--
+-- File:    ImportAccessData.pmlfnc
+-- Purpose: 从 CSV 数据文件批量导入梯子/平台数据并在 PDMS(E3D) 中建模：
+--             RLADDR  直梯(爬梯，含护笼/出口门)
+--             STRFLT  斜梯段(盘梯按弧度拆成若干段，每段一行)
+--             PLTFRM  操作平台(轮廓由 RPATH 折线定义)
+--             HANDRA  护栏(挂在 PLTFRM / STRUCTURE / STRFLT 下)
+--
+-- Usage:   1) 本文件放进 PMLLIB 搜索路径下（建议 <module>\functions\）
+--          2) 命令行执行:   pml rehash   （必要时先删 pml.index 再 rehash）
+--          3) 把 CE 导航到目标 ZONE（或 SITE）上
+--          4) 命令行执行:   !!ImportAccessData()
+--             快捷入口:     !!ImpAccess()
+--          5) 按提示选择 CSV；建完后校核模型，再 savework
+--          6) 改 CSV 后重跑即可增量追加；整批可用 Undo 一次撤销
+--
+-- 数据文件: 样例见 AccessImport_sample.csv（UTF-8，逗号分隔，32 列）。
+--           '#' 开头的行为注释；空行跳过；表头行自动跳过。
+--           列不够的行自动补空列，不会因缺列报错。
+--
+-- 坐标约定: 所有 E/N/U 均为世界坐标(WRT WORLD)，与上游建模系统全局
+--           原点一致(罐中心 E0 N0，罐底 U0)。单位 mm。
+--           方位角: 0=正北，顺时针(0=北 90=东 180=南 270=西)，
+--           对直梯=爬升时面朝的方向；对平台=甲板旋转角。
+--           路径点/轮廓点格式: E:N:U;E:N:U;... （世界坐标）
+--
+-- 元素层级: ZONE
+--             └─ STRUCTURE 'TANK-ACCESS' (自动创建/复用)
+--                  ├─ RLADDR  (直梯)
+--                  ├─ STRFLT  (斜梯/盘梯段)
+--                  ├─ PLTFRM  (平台)
+--                  │    └─ HANDRA (平台护栏)
+--                  └─ HANDRA  (独立护栏)
+--
+-- 建模模式: Layout(布局)模式——只写元素属性 + RPATH 路径点，
+--           由 SLH 内置规则生成显示几何；属性改动后 rule rexec 刷新。
+--           此模式适合: 空间校核、碰撞检查、总体审查。
+--           需要出图级详细表达(踏步/栏杆型材/SPREF 目录件)时，
+--           再走 Paragon 标准库(APPDAR/APPLDA/DDSE)的 Detailed 模式，
+--           参见交付说明中的二期方案。
+--
+-- 依赖:     E3D Design 模块 + SLH(Stairs/Ladders/Handrailing) 应用；
+--           RLADDR 合法 Owner=FRMWORK/STRUCTURE/SBFRAMEWORK，
+--           PLTFRM 合法 Owner=STRUCTURE，故统一建在 STRUCTURE 下。
+--
+-- 参考出处（PMLLIB 官方源码 + E3D DMRM 元素手册）:
+--   slh\objects\asloladder.pmlobj         RLADDR 属性/护笼 RLCAGE/出口 RLGATE
+--   slh\objects\aslostair.pmlobj          STRFLT 树(RPATH/POINTR)与朝向约定
+--   slh\objects\aslohandrail.pmlobj       HANDRA 属性/rule rexec 写法
+--   slh\objects\aslohandrailrpath.pmlobj  RPATH+POINTR 写入模式
+--   admin\forms\admreplprj.pmlfrm         FILE open('READ')+readRecord 循环
+--   design\functions\aslspecinvo.pmlfnc   PMLFILEBROWSER('OPEN') 用法
+--   DMRM5.05.322 / .049 / .471 / .502     RLADDR/PLTFRM/STRFLT/FRMWORK 手册
+--
+----------------------------------------------------------------------
+
+--=====================================================================
+-- 一、工具函数
+--=====================================================================
+
+-----------------------------------------------------------------------
+-- 解析 "E:N:U;E:N:U;..." 路径点串 → POSITION 数组(世界坐标)
+-- 非法/缺项的点自动跳过，不会中断整个导入
+-----------------------------------------------------------------------
+define function !!AccParsePoints(!s is STRING) is ARRAY
+
+  !result = ARRAY()
+  if (!s.trim().empty()) then
+    return !result
+  endif
+
+  !pts = !s.split(';')
+  do !i indices !pts
+    !p = !pts[!i].trim()
+    if (!p.empty()) then
+      skip
+    endif
+    !c = !p.split(':')
+    if (!c.size() lt 3) then
+      skip
+    endif
+    if (!c[1].trim().empty().or(!c[2].trim().empty()).or(!c[3].trim().empty())) then
+      skip
+    endif
+    !e = !c[1].trim().real() * 1mm
+    !n = !c[2].trim().real() * 1mm
+    !u = !c[3].trim().real() * 1mm
+    !result.append(object POSITION('E' & !e & ' N' & !n & ' U' & !u & ' WRT WORLD'))
+  enddo
+
+  return !result
+
+endfunction
+
+-----------------------------------------------------------------------
+-- 方位角(度, 0=北 顺时针) → 水平单位方向
+-- 与 CreateHorizontalVessel 的钟点角同一套三角函数，方向取 ENU
+-----------------------------------------------------------------------
+define function !!AccDirFromAngle(!deg is REAL) is DIRECTION
+
+  !a  = !deg * 1deg
+  !se = sin(!a) * 1000mm
+  !cn = cos(!a) * 1000mm
+  !p0 = object POSITION('E0 N0 U0 WRT WORLD')
+  !p1 = !p0.offset(E WRT WORLD, !se)
+  !p1 = !p1.offset(N WRT WORLD, !cn)
+
+  return !p0.direction(!p1)
+
+endfunction
+
+-----------------------------------------------------------------------
+-- 按位号查找已创建元素的 DBREF（并行数组线性查找）
+-----------------------------------------------------------------------
+define function !!AccFindRef(!tags is ARRAY, !refs is ARRAY, !tag is STRING) is DBREF
+
+  do !i indices !tags
+    if (!tags[!i].eq(!tag)) then
+      return !refs[!i]
+    endif
+  enddo
+
+  return nulref
+
+endfunction
+
+-----------------------------------------------------------------------
+-- 在 ZONE 下创建(或按名复用) STRUCTURE 父元素
+-----------------------------------------------------------------------
+define function !!AccEnsureStructure(!zone is DBREF, !name is STRING) is DBREF
+
+  -- 已存在同名 STRUCTURE 则复用（重复导入不炸库）
+  var !structs COLLECT ALL STRUCTURE FOR $!zone
+  do !s values !structs
+    !nm = ''
+    handle any
+      !nm = !s.name
+    endhandle
+    if (!nm.eq(!name)) then
+      return !s
+    endif
+  enddo
+
+  !!ce = !zone
+  handle any
+    TAIL
+  endhandle
+  NEW STRUCTURE
+  handle (41,8)
+    !!alert.error(|无法在该层次创建 STRUCTURE（合法 Owner: ZONE/SITE/SUPPORT/RESTRAINT）。请把 CE 放到 ZONE 或 SITE 上再导入。|)
+    return nulref
+  elsehandle ANY
+    !errText = !!error.text
+    !!alert.error('创建 STRUCTURE 失败: ' & !errText)
+    return nulref
+  endhandle
+
+  !struct = !!ce
+  !struct.name = !name
+  handle any
+  endhandle
+  !struct.description = 'Ladders & Platforms (created by ImportAccessData)'
+  handle any
+  endhandle
+
+  return !struct
+
+endfunction
+
+--=====================================================================
+-- 二、元素创建函数
+--=====================================================================
+
+-----------------------------------------------------------------------
+-- RLADDR 直梯（爬梯）
+-- 用到的列: 2位号 3描述 5E 6N 7U 8方位角 12梯高 13梯宽 14梯距角
+--           15踏步间距 19头部净空 20底部净空 22出口类型 23出口高
+--           24出口宽 25护笼宽 26护笼深 27护笼箍间距
+-- 属性出处: slh\objects\asloladder.pmlobj .create() + DMRM5.05.322
+-----------------------------------------------------------------------
+define function !!AccCreateRungLadder(!row is ARRAY, !owner is DBREF) is DBREF
+
+  !tag = !row[2].trim()
+
+  -- 必须有基点
+  if (!row[5].trim().empty().or(!row[6].trim().empty()).or(!row[7].trim().empty())) then
+    !!alert.warning(|直梯 $!tag: 缺少基点 E/N/U，已跳过。|)
+    return nulref
+  endif
+
+  !!ce = !owner
+  handle any
+    TAIL
+  endhandle
+  NEW RLADDR
+  handle (41,8)
+    !!alert.warning(|直梯 $!tag: 当前层次不允许创建 RLADDR（合法 Owner: FRMWORK/STRUCTURE/SBFRAMEWORK），已跳过。|)
+    return nulref
+  elsehandle ANY
+    !errText = !!error.text
+    !!alert.warning(|直梯 $!tag 创建失败: $!errText|)
+    return nulref
+  endhandle
+
+  !elem = !!ce
+
+  -- 名称 / 描述
+  !elem.name = !tag
+  handle any
+    !!alert.warning(|直梯 $!tag 命名失败（可能重名或超长），沿用系统自动名称。|)
+  endhandle
+  if (!row[3].trim().empty().not()) then
+    !elem.description = !row[3].trim()
+    handle any
+    endhandle
+  endif
+
+  -- 位置 / 朝向（官方约定: Y=爬升面朝方向, Z=U，见 asloladder.save）
+  !e = !row[5].trim().real() * 1mm
+  !n = !row[6].trim().real() * 1mm
+  !u = !row[7].trim().real() * 1mm
+  !elem.position = object POSITION('E' & !e & ' N' & !n & ' U' & !u & ' WRT WORLD')
+  handle any
+    !!alert.warning(|直梯 $!tag 定位失败，请手工核对 position。|)
+  endhandle
+
+  !deg = 0
+  if (!row[8].trim().empty().not()) then
+    !deg = !row[8].trim().real()
+  endif
+  !dir = !!AccDirFromAngle(!deg)
+  !elem.orientation = object ORIENTATION('Y IS ' & !dir.string() & ' AND Z IS U')
+  handle any
+    !!alert.warning(|直梯 $!tag 朝向设置失败，请手工核对 orientation。|)
+  endhandle
+
+  -- 几何参数（DMRM5.05.322 属性表）
+  !v = !row[12].trim()
+  if (!v.empty().not()) then
+    !elem.height = !v.real() * 1mm
+  endif
+  !v = !row[13].trim()
+  if (!v.empty().not()) then
+    !elem.width = !v.real() * 1mm
+  endif
+  !v = !row[14].trim()
+  if (!v.empty().not()) then
+    !elem.lPitch = !v.real() * 1deg
+  endif
+  !v = !row[15].trim()
+  if (!v.empty().not()) then
+    !elem.rungSpacing = !v.real() * 1mm
+  endif
+  !v = !row[19].trim()
+  if (!v.empty().not()) then
+    !elem.headroom = !v.real() * 1mm
+  endif
+  !v = !row[20].trim()
+  if (!v.empty().not()) then
+    !elem.footRoom = !v.real() * 1mm
+  endif
+
+  -- 出口方向（NONE/FRONT/LEFT/RIGHT）
+  !exit = !row[22].trim().upcase()
+  if (!exit.empty().not().and(!exit.neq('NONE'))) then
+    !elem.extDirection = !exit
+    handle any
+    endhandle
+    !v = !row[23].trim()
+    if (!v.empty().not()) then
+      !elem.exHeight = !v.real() * 1mm
+    endif
+    !v = !row[24].trim()
+    if (!v.empty().not()) then
+      !elem.exWidth = !v.real() * 1mm
+    endif
+  endif
+
+  -- 护笼 RLCAGE（合法 Owner: RLADDR；三项任一给了就建）
+  !cage = nulref
+  !hasCage = false
+  !v = !row[25].trim()
+  if (!v.empty().not()) then
+    !hasCage = true
+  endif
+  !v = !row[26].trim()
+  if (!v.empty().not()) then
+    !hasCage = true
+  endif
+  !v = !row[27].trim()
+  if (!v.empty().not()) then
+    !hasCage = true
+  endif
+
+  if (!hasCage) then
+    !!ce = !elem
+    RLCAGE 1
+    handle any
+      NEW RLCAGE
+    endhandle
+    !cage = !!ce
+    !v = !row[25].trim()
+    if (!v.empty().not()) then
+      !cage.width = !v.real() * 1mm
+    endif
+    !v = !row[26].trim()
+    if (!v.empty().not()) then
+      !cage.depth = !v.real() * 1mm
+    endif
+    !v = !row[27].trim()
+    if (!v.empty().not()) then
+      !cage.hoopSpacing = !v.real() * 1mm
+    endif
+  endif
+
+  -- 出口门 RLGATE（合法 Owner: RLCAGE；没有护笼先补建一个）
+  if (!exit.empty().not().and(!exit.neq('NONE'))) then
+    if (!cage.badref()) then
+      !!ce = !elem
+      RLCAGE 1
+      handle any
+        NEW RLCAGE
+      endhandle
+      !cage = !!ce
+    endif
+    !!ce = !cage
+    RLGATE 1
+    handle any
+      NEW RLGATE
+    endhandle
+    !gate = !!ce
+    !gate.hgSide = !exit
+    handle any
+    endhandle
+  endif
+
+  -- 刷新内置规则，生成布局显示几何
+  !!ce = !elem
+  rule rexec
+
+  return !elem
+
+endfunction
+
+-----------------------------------------------------------------------
+-- STRFLT 斜梯段（盘梯按弧度拆成若干段，每段一行；
+--              也可以一段一行、路径点给中间经过点）
+-- 用到的列: 2位号 3描述 5-7 起点E/N/U 9-11 终点E/N/U 16踏步高
+--           17踏步数 18踏步宽 19头部净空 21板厚 31路径点(中间点)
+-- 属性出处: slh\objects\aslostair.pmlobj + DMRM5.05.471
+-----------------------------------------------------------------------
+define function !!AccCreateStairFlight(!row is ARRAY, !owner is DBREF) is DBREF
+
+  !tag = !row[2].trim()
+
+  -- 起点/终点都必须有
+  if (!row[5].trim().empty().or(!row[6].trim().empty()).or(!row[7].trim().empty())) then
+    !!alert.warning(|斜梯 $!tag: 缺少起点 E/N/U，已跳过。|)
+    return nulref
+  endif
+  if (!row[9].trim().empty().or(!row[10].trim().empty()).or(!row[11].trim().empty())) then
+    !!alert.warning(|斜梯 $!tag: 缺少终点 E/N/U，已跳过。|)
+    return nulref
+  endif
+
+  !e1 = !row[5].trim().real() * 1mm
+  !n1 = !row[6].trim().real() * 1mm
+  !u1 = !row[7].trim().real() * 1mm
+  !e2 = !row[9].trim().real() * 1mm
+  !n2 = !row[10].trim().real() * 1mm
+  !u2 = !row[11].trim().real() * 1mm
+
+  !pStart = object POSITION('E' & !e1 & ' N' & !n1 & ' U' & !u1 & ' WRT WORLD')
+  !pEnd   = object POSITION('E' & !e2 & ' N' & !n2 & ' U' & !u2 & ' WRT WORLD')
+
+  -- 朝向：官方约定 ori = 'Y is <水平方向>'（aslostair.pmlobj:429）
+  !pA = object POSITION('E' & !e1 & ' N' & !n1 & ' U0 WRT WORLD')
+  !pB = object POSITION('E' & !e2 & ' N' & !n2 & ' U0 WRT WORLD')
+  !dir = !pA.direction(!pB)
+
+  !!ce = !owner
+  handle any
+    TAIL
+  endhandle
+  NEW STRFLT
+  handle (41,8)
+    !!alert.warning(|斜梯 $!tag: 当前层次不允许创建 STRFLT（合法 Owner: FRMWORK/STRUCTURE/SBFRAMEWORK/STRTWR/STRWELL），已跳过。|)
+    return nulref
+  elsehandle ANY
+    !errText = !!error.text
+    !!alert.warning(|斜梯 $!tag 创建失败: $!errText|)
+    return nulref
+  endhandle
+
+  !elem = !!ce
+
+  !elem.name = !tag
+  handle any
+  endhandle
+  if (!row[3].trim().empty().not()) then
+    !elem.description = !row[3].trim()
+    handle any
+    endhandle
+  endif
+
+  !elem.position = !pStart
+  handle any
+    !!alert.warning(|斜梯 $!tag 定位失败，请手工核对 position。|)
+  endhandle
+  !elem.orientation = object ORIENTATION('Y IS ' & !dir.string())
+  handle any
+    !!alert.warning(|斜梯 $!tag 朝向设置失败，请手工核对 orientation。|)
+  endhandle
+
+  -- 踏步高：显式给了用给的；只给踏步数 → 总升/步数；都没有 → 200mm
+  !rise = 0mm
+  !v = !row[16].trim()
+  if (!v.empty().not()) then
+    !rise = !v.real() * 1mm
+  endif
+  if (!rise.eq(0mm)) then
+    !v = !row[17].trim()
+    if (!v.empty().not()) then
+      !nSteps = !v.real()
+      if (!nSteps.gt(0)) then
+        !rise = (!u2 - !u1).abs() / !nSteps
+      endif
+    endif
+  endif
+  if (!rise.eq(0mm)) then
+    !rise = 200mm
+  endif
+  !elem.rise = !rise
+  !elem.lRise = !rise
+
+  !v = !row[18].trim()
+  if (!v.empty().not()) then
+    !elem.tWidth = !v.real() * 1mm
+  endif
+  !v = !row[19].trim()
+  if (!v.empty().not()) then
+    !elem.headroom = !v.real() * 1mm
+  endif
+  !v = !row[21].trim()
+  if (!v.empty().not()) then
+    !elem.fThickness = !v.real() * 1mm
+  endif
+
+  -- 总升/总进：布局几何的驱动量（DMRM5.05.471: ORise/OGoing）
+  !dx = !e2 - !e1
+  !dy = !n2 - !n1
+  !elem.oRise = (!u2 - !u1).abs()
+  !elem.oGoing = sqrt(!dx * !dx + !dy * !dy)
+
+  -- RPATH：起点 → 中间经过点 → 终点（盘梯的中间点放 31 列）
+  !pts = ARRAY()
+  !pts.append(!pStart)
+  !mid = !!AccParsePoints(!row[31])
+  do !i indices !mid
+    !pts.append(!mid[!i])
+  enddo
+  !pts.append(!pEnd)
+
+  !!ce = !elem
+  NEW RPATH
+  !rpath = !!ce
+  do !i indices !pts
+    !!ce = !rpath
+    handle any
+      TAIL
+    endhandle
+    NEW POINTR
+    !!ce.position = !pts[!i]
+    handle any
+    endhandle
+  enddo
+
+  !!ce = !elem
+  rule rexec
+
+  return !elem
+
+endfunction
+
+-----------------------------------------------------------------------
+-- PLTFRM 操作平台
+-- 用到的列: 2位号 3描述 5-7 锚点E/N/U 8方位角(甲板旋转)
+--           19头部净空 21板厚 31轮廓点(闭合多边形,世界坐标)
+-- 属性出处: DMRM5.05.049（Thickn/Headroom；合法 Owner: STRUCTURE）
+-----------------------------------------------------------------------
+define function !!AccCreatePlatform(!row is ARRAY, !owner is DBREF) is DBREF
+
+  !tag = !row[2].trim()
+
+  if (!row[5].trim().empty().or(!row[6].trim().empty()).or(!row[7].trim().empty())) then
+    !!alert.warning(|平台 $!tag: 缺少锚点 E/N/U，已跳过。|)
+    return nulref
+  endif
+
+  !e = !row[5].trim().real() * 1mm
+  !n = !row[6].trim().real() * 1mm
+  !u = !row[7].trim().real() * 1mm
+
+  !!ce = !owner
+  handle any
+    TAIL
+  endhandle
+  NEW PLTFRM
+  handle (41,8)
+    !!alert.warning(|平台 $!tag: 当前层次不允许创建 PLTFRM（合法 Owner: STRUCTURE），已跳过。|)
+    return nulref
+  elsehandle ANY
+    !errText = !!error.text
+    !!alert.warning(|平台 $!tag 创建失败: $!errText|)
+    return nulref
+  endhandle
+
+  !elem = !!ce
+
+  !elem.name = !tag
+  handle any
+  endhandle
+  if (!row[3].trim().empty().not()) then
+    !elem.description = !row[3].trim()
+    handle any
+    endhandle
+  endif
+
+  !elem.position = object POSITION('E' & !e & ' N' & !n & ' U' & !u & ' WRT WORLD')
+  handle any
+  endhandle
+
+  -- 甲板水平；给了方位角就绕 U 旋转（X=方位方向, Z=U，右手系）
+  !deg = 0
+  if (!row[8].trim().empty().not()) then
+    !deg = !row[8].trim().real()
+  endif
+  if (!deg.eq(0)) then
+    !dir = !!AccDirFromAngle(!deg)
+    !elem.orientation = object ORIENTATION('X IS ' & !dir.string() & ' AND Z IS U')
+  else
+    !elem.orientation = object ORIENTATION('Z IS U')
+  endif
+  handle any
+  endhandle
+
+  !v = !row[19].trim()
+  if (!v.empty().not()) then
+    !elem.headroom = !v.real() * 1mm
+  endif
+  !v = !row[21].trim()
+  if (!v.empty().not()) then
+    !elem.thickn = !v.real() * 1mm
+  endif
+
+  -- 甲板轮廓 RPATH（合法 Member: RPATH；布局模式由轮廓生成铺板）
+  !outline = !!AccParsePoints(!row[31])
+  if (!outline.size() lt 3) then
+    !!alert.warning(|平台 $!tag: 轮廓点少于 3 个，甲板可能不生成，请补 31 列(路径点)。|)
+  endif
+
+  !!ce = !elem
+  NEW RPATH
+  !rpath = !!ce
+  do !i indices !outline
+    !!ce = !rpath
+    handle any
+      TAIL
+    endhandle
+    NEW POINTR
+    !!ce.position = !outline[!i]
+    handle any
+    endhandle
+  enddo
+
+  !!ce = !elem
+  rule rexec
+
+  return !elem
+
+endfunction
+
+-----------------------------------------------------------------------
+-- HANDRA 护栏（挂 PLTFRM / STRUCTURE / STRFLT 下，由 4 列(父位号)指定）
+-- 用到的列: 2位号 3描述 4父位号 28护栏高(可';'分隔多道)
+--           29立柱间距 30闭环(1/0) 31路径点(世界坐标折线)
+-- 属性出处: slh\objects\aslohandrail.pmlobj .updateDb()
+-----------------------------------------------------------------------
+define function !!AccCreateHandrail(!row is ARRAY, !owner is DBREF) is DBREF
+
+  !tag = !row[2].trim()
+
+  !pts = !!AccParsePoints(!row[31])
+  if (!pts.size() lt 2) then
+    !!alert.warning(|护栏 $!tag: 路径点少于 2 个，已跳过。|)
+    return nulref
+  endif
+
+  !!ce = !owner
+  handle any
+    TAIL
+  endhandle
+  NEW HANDRA
+  handle (41,8)
+    !!alert.warning(|护栏 $!tag: 当前层次不允许创建 HANDRA，已跳过。|)
+    return nulref
+  elsehandle ANY
+    !errText = !!error.text
+    !!alert.warning(|护栏 $!tag 创建失败: $!errText|)
+    return nulref
+  endhandle
+
+  !elem = !!ce
+
+  !elem.name = !tag
+  handle any
+  endhandle
+  if (!row[3].trim().empty().not()) then
+    !elem.description = !row[3].trim()
+    handle any
+    endhandle
+  endif
+
+  -- 护栏高度数组（[1] 为最高那道扶手，官方要求降序）
+  !rails = ARRAY()
+  !rhs = !row[28].trim().split(';')
+  do !i indices !rhs
+    !v = !rhs[!i].trim()
+    if (!v.empty().not()) then
+      !rails.append(!v.real() * 1mm)
+    endif
+  enddo
+  if (!rails.size().gt(1)) then
+    if (!rails[1].lt(!rails[!rails.size()])) then
+      !rails.invert()
+    endif
+  endif
+  if (!rails.size().gt(0)) then
+    !elem.railHeight = !rails
+  endif
+
+  !v = !row[29].trim()
+  if (!v.empty().not()) then
+    !elem.postSpacing = !v.real() * 1mm
+  endif
+
+  !v = !row[30].trim()
+  if (!v.eq('1').or(!v.upcase().eq('TRUE')).or(!v.upcase().eq('YES'))) then
+    !elem.closeFlag = true
+  else
+    !elem.closeFlag = false
+  endif
+
+  -- 位置取路径首点（与 aslohandrail.updateDb 的处理一致）
+  !elem.position = !pts[1]
+  handle any
+  endhandle
+
+  -- 朝向：挂在梯段(STRFLT)下的护栏不设朝向，由梯段规则推导；
+  --       其余(平台/独立护栏)按水平处理
+  if (!owner.type.neq('STRFLT')) then
+    !elem.orientation = object ORIENTATION('Z IS U')
+    handle any
+    endhandle
+  endif
+
+  -- 路径 RPATH + POINTR
+  !!ce = !elem
+  NEW RPATH
+  !rpath = !!ce
+  do !i indices !pts
+    !!ce = !rpath
+    handle any
+      TAIL
+    endhandle
+    NEW POINTR
+    !!ce.position = !pts[!i]
+    handle any
+    endhandle
+  enddo
+
+  !!ce = !elem
+  rule rexec
+
+  return !elem
+
+endfunction
+
+--=====================================================================
+-- 三、主入口
+--=====================================================================
+define function !!ImportAccessData() is BOOLEAN
+
+  --------------------------------------------------------------------
+  -- 1. CE 必须在 ZONE/SITE（STRUCTURE 的合法 Owner）
+  --------------------------------------------------------------------
+  !ceType = !!ce.type
+  if (!ceType.inset('ZONE', 'SITE').not()) then
+    !!alert.error(|当前 CE 是 $!ceType。请先把 CE 导航到目标 ZONE（或 SITE）上再导入。|)
+    return false
+  endif
+  !zone = !!ce
+
+  --------------------------------------------------------------------
+  -- 2. 选择 CSV 文件（OPEN 模式文件浏览器）
+  --------------------------------------------------------------------
+  using namespace 'Aveva.Core.Presentation'
+  !browser = object PMLFILEBROWSER('OPEN')
+  !browser.show(|%AVEVA_DESIGN_USER%|, '', '选择梯子/平台数据 CSV', false, 'CSV 文件 (*.csv)|*.csv', 1)
+  !fileName = !browser.file()
+  if (!fileName.empty()) then
+    return false
+  endif
+
+  --------------------------------------------------------------------
+  -- 3. 打开文件（READ 模式，逐行读；写法照抄 admreplprj.pmlfrm）
+  --------------------------------------------------------------------
+  !file = object FILE(!fileName)
+  !file.open('READ')
+  handle any
+    !!alert.error(|无法打开文件: $!fileName|)
+    return false
+  endhandle
+
+  --------------------------------------------------------------------
+  -- 4. UNDO 标记：整批导入可一次撤销
+  --------------------------------------------------------------------
+  !undo = object UNDOABLE()
+  !undo.description('Import Ladders/Platforms from CSV')
+  !undo.add()
+
+  --------------------------------------------------------------------
+  -- 5. 父 STRUCTURE（自动创建/复用）
+  --------------------------------------------------------------------
+  !struct = !!AccEnsureStructure(!zone, 'TANK-ACCESS')
+  if (!struct.badref()) then
+    !file.close()
+    return false
+  endif
+
+  --------------------------------------------------------------------
+  -- 6. 位号 → DBREF 登记表 + 计数器
+  --------------------------------------------------------------------
+  !tags = ARRAY()
+  !refs = ARRAY()
+  !nLadder = 0
+  !nStair  = 0
+  !nPlat   = 0
+  !nRail   = 0
+  !nSkip   = 0
+
+  --------------------------------------------------------------------
+  -- 7. 逐行读取并分发
+  --------------------------------------------------------------------
+  do !lineNo
+
+    !text = !file.readRecord()
+    handle (41,319)
+      -- EOF：!text 保持未设置，下面 break
+    elsehandle (41,384)
+      -- 超长行，跳过
+      skip
+    elsehandle ANY
+      break
+    endhandle
+
+    if (!text.unset()) then
+      break
+    endif
+
+    !line = !text.trim()
+    if (!line.empty()) then
+      skip
+    endif
+    if (!line.substring(1,1).eq('#')) then
+      skip
+    endif
+
+    -- 拆分并补齐到 32 列（缺列不报错）
+    !row = !line.split(',')
+    do !ci from 1 to 32
+      if (!row.size() lt !ci) then
+        !row.append('')
+      endif
+    enddo
+
+    !type = !row[1].trim().upcase()
+    !tag  = !row[2].trim()
+
+    if (!type.eq('RLADDR')) then
+
+      !ref = !!AccCreateRungLadder(!row, !struct)
+      if (!ref.badref().not()) then
+        !tags.append(!tag)
+        !refs.append(!ref)
+        !nLadder = !nLadder + 1
+      endif
+
+    elseif (!type.eq('STRFLT')) then
+
+      !ref = !!AccCreateStairFlight(!row, !struct)
+      if (!ref.badref().not()) then
+        !tags.append(!tag)
+        !refs.append(!ref)
+        !nStair = !nStair + 1
+      endif
+
+    elseif (!type.eq('PLTFRM')) then
+
+      !ref = !!AccCreatePlatform(!row, !struct)
+      if (!ref.badref().not()) then
+        !tags.append(!tag)
+        !refs.append(!ref)
+        !nPlat = !nPlat + 1
+      endif
+
+    elseif (!type.eq('HANDRA')) then
+
+      -- 父位号 → 已创建元素；缺省挂 STRUCTURE
+      !owner = !struct
+      !parentTag = !row[4].trim()
+      if (!parentTag.empty().not()) then
+        !found = !!AccFindRef(!tags, !refs, !parentTag)
+        if (!found.badref().not()) then
+          !owner = !found
+        else
+          !!alert.warning(|护栏 $!tag: 父位号 $!parentTag 未找到（可能该元素的行在后面，或位号写错），已挂到 TANK-ACCESS。|)
+        endif
+      endif
+
+      !ref = !!AccCreateHandrail(!row, !owner)
+      if (!ref.badref().not()) then
+        !tags.append(!tag)
+        !refs.append(!ref)
+        !nRail = !nRail + 1
+      endif
+
+    else
+
+      !nSkip = !nSkip + 1
+
+    endif
+
+  enddo
+
+  !file.close()
+
+  --------------------------------------------------------------------
+  -- 8. 汇报 + CE 回到 STRUCTURE 方便继续操作
+  --------------------------------------------------------------------
+  !!alert.info(|导入完成：直梯 $!nLadder 个，斜梯/盘梯段 $!nStair 个，平台 $!nPlat 个，护栏 $!nRail 个，跳过 $!nSkip 行(含表头)。请校核模型后 savework。|)
+
+  !!ce = !struct
+
+  return true
+
+endfunction
+
+----------------------------------------------------------------------
+-- 快捷入口（命令行直接用这个更省事）
+----------------------------------------------------------------------
+define function !!ImpAccess()
+  !!ImportAccessData()
+endfunction
+
+-- End of ImportAccessData.pmlfnc

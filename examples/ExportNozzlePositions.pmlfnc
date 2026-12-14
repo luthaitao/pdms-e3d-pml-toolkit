@@ -1,0 +1,126 @@
+----------------------------------------------------------------------
+--
+-- File:    ExportNozzlePositions.pmlfnc
+-- Purpose: Export equipment nozzle position/orientation data to CSV
+-- Usage:   $M ExportNozzlePositions
+--          Then run: !!ExportNozzlePositions()
+--
+-- Scope:   If CE is EQUI   -> export nozzles under that equipment
+--          If CE is ZONE   -> export nozzles under that zone
+--          Otherwise       -> export all nozzles in current MDB
+--
+----------------------------------------------------------------------
+
+define function !!ExportNozzlePositions()
+
+   -- Prompt for output file using .NET file browser
+   using namespace 'Aveva.Core.Presentation'
+   !browser = object PMLFILEBROWSER('SAVE')
+   !seedFile = |NozzlePositions_$(!!user)_$(!!date).csv|
+   !browser.show(|%AVEVA_DESIGN_USER%|, !seedFile, 'Save Nozzle CSV', false, 'CSV Files (*.csv)|*.csv', 1)
+   
+   if (!browser.file().eq('')) then
+      return
+   endif
+   
+   !fileName = !browser.file()
+   
+   -- Create and open file
+   !outFile = object FILE(!fileName)
+   !outFile.open('OVERWRITE')
+   handle any
+      !!alert.error(|Unable to create file: $!fileName|)
+      return
+   endhandle
+   
+   -- Write UTF-8 BOM + CSV header (Excel-friendly)
+   !outFile.writeRecord(|\uFEFFEquipmentName,NozzleName,P1Bore,P1Conn,PosE(mm),PosN(mm),PosU(mm),P1Direction,Height,Duty,Temp,Pressure,Description|)
+   
+   -- Determine collection scope based on current element (CE)
+   if(!!ce.type eq 'EQUI') then
+      var !nozzles COLLECT ALL NOZZ FOR CE
+   elseif(!!ce.type eq 'ZONE') then
+      var !nozzles COLLECT ALL NOZZ FOR CE
+   elseif(!!ce.type eq 'SITE') then
+      var !nozzles COLLECT ALL NOZZ FOR CE
+   else
+      var !nozzles COLLECT ALL NOZZ WITH (NOT BADREF(SITE))
+   endif
+   
+   !count = (!nozzles.size())
+   if(!count.eq(0)) then
+      !outFile.close()
+      !!alert.warning('No nozzles found in the selected scope.')
+      return
+   endif
+   
+   -- Iterate and export each nozzle
+   do !i from 1 to !count
+      
+      -- Navigate to nozzle element
+      $!nozzles[!i]
+      handle any
+         skip
+      endhandle
+      
+      -- Equipment owner name
+      !eqName = (!owner.name)
+      
+      -- Nozzle basic attributes
+      !nzName = (name)
+      !desc   = (description)
+      !duty   = (duty)
+      !temp   = (temperature)
+      !press  = (pressure)
+      !ht     = (height)
+      
+      -- P-point attributes (handle cases where they may be unset)
+      !bore = (p1 bore)
+      handle any
+         !bore = ''
+      endhandle
+      
+      !conn = (p1 conn)
+      handle any
+         !conn = ''
+      endhandle
+      
+      !dir = (p1 dir in site)
+      handle any
+         !dir = ''
+      endhandle
+      
+      -- Position in World coordinates (returns POSITION object)
+      !posWorld = (pos wrt world)
+      handle any
+         !posWorld = object POSITION()
+      endhandle
+      
+      -- Format numeric coordinates with 2 decimal places
+      !e = !posWorld.east.string('D2')
+      !n = !posWorld.north.string('D2')
+      !u = !posWorld.up.string('D2')
+      
+      -- Handle unset text values
+      if(!desc.unset()) then !desc = '' endif
+      if(!duty.unset()) then !duty = '' endif
+      if(!temp.unset()) then !temp = '' endif
+      if(!press.unset()) then !press = '' endif
+      if(!ht.unset()) then !ht = '' endif
+      
+      -- Write CSV record (comma-separated)
+      !line = |$!eqName,$!nzName,$!bore,$!conn,$!e,$!n,$!u,$!dir,$!ht,$!duty,$!temp,$!press,$!desc|
+      !outFile.writeRecord(!line)
+      
+   enddo
+   
+   !outFile.close()
+   
+   !!alert.info(|Exported $!count nozzle(s) to:\n$!fileName|)
+   
+endfunction
+----------------------------------------------------------------------
+-- Quick wrapper for command-line usage
+define function !!ExpNozz()
+   !!ExportNozzlePositions()
+endfunction

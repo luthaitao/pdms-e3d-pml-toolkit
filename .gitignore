@@ -1,0 +1,26 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# ---- IDE / OS ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 本地产物 ----
+out/
+.cache/
+*.log
+
+# ---- Office/WPS 临时文件 ----
+~$*.docx
+~$*.pptx
+~$*.xlsx
+.~lock.*#

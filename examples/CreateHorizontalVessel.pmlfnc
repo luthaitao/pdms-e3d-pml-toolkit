@@ -1,0 +1,311 @@
+----------------------------------------------------------------------
+--
+-- File:    CreateHorizontalVessel.pmlfnc
+-- Purpose: 参数化创建一台卧式容器（卧式设备）：
+--            EQUI 设备本体 + 筒体 CYLI + 两个封头 DISH + 若干管口 NOZZ
+--            + 两个简化鞍座 BOX（仅用于空间校核）
+--
+-- Usage:   1) 本文件放进 PMLLIB 搜索路径下（建议 <module>\functions\）
+--          2) 命令行执行:   pml rehash        （必要时先删掉 pml.index 再 rehash）
+--          3) 命令行执行:   $M CreateHorizontalVessel
+--          4) 把 CE 导航到一台 ZONE（或 SITE）上，再执行:
+--             !!CreateHorizontalVessel()
+--             快捷入口: !!CreateHVessel()
+--
+-- 坐标约定: EQUI 原点 = 【西端切线 与 容器轴线 的交点】
+--           筒体局部 Z 轴(轴向) 朝东 → 容器整体沿东西方向卧放
+--           !baseU = 容器轴线标高（相对 owner 坐标系）
+--
+-- 依赖:    Design 模块（Equipment 应用），具备创建 primitive 的权限
+-- 提醒:    创建完毕后请校核模型再 savework；脚本已加 UNDOABLE 标记，
+--           错误时可以用 Undo 一次性撤销整台设备。
+--
+-- 参考出处（PMLLIB 官方源码）:
+--   design\forms\genprimitives.pmlfrm  创建/定位 primitive 的标准写法
+--   design\forms\equnozzle.pmlfrm      创建 nozzle、设 P1 方向的标准写法
+--   design\forms\equcreatestd.pmlfrm   创建 EQUI 的标准写法
+--   design\forms\equimportmanager.pmlfrm  NEW CYLI ... END 块 + ORIENTATION 用法
+--
+----------------------------------------------------------------------
+
+define function !!CreateHorizontalVessel() is BOOLEAN
+
+  --------------------------------------------------------------------
+  -- 1. 参数（按项目标准改这一段即可）
+  --------------------------------------------------------------------
+  !tag        = !!alert.input('容器位号 (Tag)', 'V-101')
+  -- 用户取消输入或输入为空 → 直接退出
+  if (!tag.unset()) then
+    return false
+  endif
+  if (!tag.eq('')) then
+    return false
+  endif
+
+  !diameter   = 2000mm    -- 筒体内径
+  !ttLength   = 6000mm    -- 切线长 T/T
+  !headHeight = 500mm     -- 封头高度（2:1 椭圆封头 ≈ D/4）
+  !headRadius = 200mm     -- 封头折边(knuckle)半径
+  !baseU      = 3000mm    -- 容器轴线标高（相对 owner 坐标系）
+
+  !radius     = !diameter / 2
+
+  -- 管口数据
+  -- 格式:  |名称, 距西端切线(mm), 钟点角(度: 0=正上 90=北 180=正下 270=南), 外伸长度(mm)|
+  !nozzleData[1] = |N1,1000,0,200|
+  !nozzleData[2] = |N2,5000,0,200|
+  !nozzleData[3] = |N3,3000,180,200|
+  !nozzleData[4] = |M1,1000,90,150|
+
+  -- 鞍座轴向位置（距西端切线）
+  !saddleStation[1] = 1200mm
+  !saddleStation[2] = !ttLength - 1200mm
+
+  --------------------------------------------------------------------
+  -- 2. 检查当前层次（EQUI 只能建在 ZONE 下）
+  --------------------------------------------------------------------
+  !ownerType = !!ce.type
+  !inZone    = !ownerType.inset('ZONE', 'SITE')
+  if (!inZone.not()) then
+    !!alert.error(|当前 CE 是 $!ownerType，无法在其下创建 EQUI。请先导航到一台 ZONE 或 SITE。|)
+    return false
+  endif
+
+  --------------------------------------------------------------------
+  -- 3. UNDO 标记：整台设备可一次撤销
+  --------------------------------------------------------------------
+  !undo = object UNDOABLE()
+  !undo.description('Create Horizontal Vessel ' & !tag)
+  !undo.add()
+
+  --------------------------------------------------------------------
+  -- 4. 设备本体 EQUI
+  --------------------------------------------------------------------
+  NEW EQUI
+  handle any
+    !errText = !!error.text
+    !!alert.error('创建 EQUI 失败: ' & !errText)
+    return false
+  endhandle
+
+  !equi = !!ce
+  !equi.name = !tag
+  handle any
+    !!alert.warning(|位号 $!tag 已被占用或超长，沿用系统自动名称。|)
+  endhandle
+  !equi.description = 'Horizontal vessel (created by CreateHorizontalVessel)'
+
+  -- 把 EQUI 原点放到“西端切线 ∩ 轴线”的位置
+  !equiPos = object POSITION('E0 N0 U' & !baseU & ' WRT OWNER')
+  !equi.position = !equiPos
+  handle any
+    !!alert.warning('EQUI 定位失败，请手工核对 position。')
+  endhandle
+
+  --------------------------------------------------------------------
+  -- 5. 筒体 CYLI
+  --    轴向 = 局部 Z 轴，此处让 Z 朝东；Y 朝上 → X 自动为北（右手系）
+  --    筒体原点 = 西端切线处的端面圆心，向 +E 长 !ttLength
+  --------------------------------------------------------------------
+  NEW CYLI
+  handle any
+    !errText = !!error.text
+    !!alert.error('创建筒体失败: ' & !errText)
+    return false
+  endhandle
+
+  !shell = !!ce
+  !shell.position    = object POSITION('E0 N0 U0 WRT OWNER')
+  !shell.orientation = object ORIENTATION('Z IS E AND Y IS U')
+  !shell.diameter    = !diameter
+  !shell.height      = !ttLength
+  !shell.name        = !tag & '-SHELL'
+  handle any
+  endhandle
+
+  --------------------------------------------------------------------
+  -- 6. 两个封头 DISH
+  --    封头 base 平面落在切线处，局部 Z 轴指向筒体外侧 → 向外交出
+  --------------------------------------------------------------------
+  !westPos = object POSITION('E0 N0 U0 WRT OWNER')
+  !eastPos = object POSITION('E' & !ttLength & ' N0 U0 WRT OWNER')
+
+  -- 西封头（Z 朝西）
+  NEW DISH
+  handle any
+    !errText = !!error.text
+    !!alert.error('创建西封头失败: ' & !errText)
+    return false
+  endhandle
+  !headW = !!ce
+  !headW.position    = !westPos
+  !headW.orientation = object ORIENTATION('Z IS W AND Y IS U')
+  !headW.diameter    = !diameter
+  !headW.height      = !headHeight
+  !headW.radius      = !headRadius
+  !headW.name        = !tag & '-HEAD-W'
+  handle any
+  endhandle
+
+  -- 东封头（Z 朝东）
+  NEW DISH
+  handle any
+    !errText = !!error.text
+    !!alert.error('创建东封头失败: ' & !errText)
+    return false
+  endhandle
+  !headE = !!ce
+  !headE.position    = !eastPos
+  !headE.orientation = object ORIENTATION('Z IS E AND Y IS U')
+  !headE.diameter    = !diameter
+  !headE.height      = !headHeight
+  !headE.radius      = !headRadius
+  !headE.name        = !tag & '-HEAD-E'
+  handle any
+  endhandle
+
+  --------------------------------------------------------------------
+  -- 7. 管口 NOZZ
+  --    管口原点取在筒体表面的接管点；P1 方向 = 由轴线指向该点的径向
+  --    （若项目约定 P1 位于管口外端面，把 !surfacePos 换成 !facePos 即可）
+  --------------------------------------------------------------------
+  !nozzleCount = (!nozzleData.size())
+  !nozzCreated = 0
+
+  do !i from 1 to !nozzleCount
+
+    !parts   = !nozzleData[!i].split(',')
+    !nzName  = !parts[1]
+    !station = !parts[2].real() * 1mm       -- 距西端切线的轴向距离
+    !angle   = !parts[3].real() * 1deg      -- 钟点角
+    !proj    = !parts[4].real() * 1mm       -- 外伸长度
+
+    if (!station.gt(!ttLength)) then
+      !!alert.warning(|管口 $!nzName 的轴向位置超出切线长，已跳过。|)
+      skip
+    endif
+
+    -- 钟点角 → 筒体截面上 N / U 偏移（0 度在正上方，顺时针：0→北→下→南）
+    !nOffset = !radius * sin(!angle)
+    !uOffset = !radius * cos(!angle)
+
+    !surfacePos = object POSITION('E' & !station & ' N' & !nOffset & ' U' & !uOffset & ' WRT OWNER')
+    !axisPos    = object POSITION('E' & !station & ' N0 U0 WRT OWNER')
+
+    -- 径向朝外方向：轴线上的点 → 筒体表面点
+    !radialDir  = !axisPos.direction(!surfacePos)
+
+    -- 管口外端面位置；若项目约定 P1 位于外端面，把下面的 !nozz.position 换成 !facePos
+    !facePos    = !surfacePos.offset(!radialDir, !proj)
+
+    !!ce = !equi
+    !created = true
+    NEW NOZZ
+    handle (41,8)
+      !errText = !!error.text
+      !!alert.warning(|管口 $!nzName 创建失败（当前层次不允许）: $!errText|)
+      !created = false
+    elsehandle ANY
+      !errText = !!error.text
+      !!alert.warning(|管口 $!nzName 创建失败: $!errText|)
+      !created = false
+    endhandle
+
+    if (!created.not()) then
+      skip
+    endif
+
+    !nozz = !!ce
+    !nozz.name     = !nzName
+    handle any
+    endhandle
+
+    !nozz.position = !surfacePos
+    !nozz.height   = !proj
+
+    -- P1 方向：CADC 命令，传 DIRECTION 对象（与 equnozzle.pmlfrm 写法一致）
+    ORI P1 IS $!radialDir
+    handle any
+      !!alert.warning(|管口 $!nzName 的 P1 方向设置失败，请手工核对。|)
+    endhandle
+
+    !nozzCreated = !nozzCreated + 1
+
+  enddo
+
+  --------------------------------------------------------------------
+  -- 8. 鞍座（简化 BOX，仅供空间校核）
+  --    说明：E3D 文档中 BOX 的定位原点是“第一个角点”。
+  --          若你的项目模板按盒体中心定位，把 !boxOriginIsCentre 改成 true。
+  --          正式鞍座请用 Supports 模块或设备制造图，不要用这里的示意体。
+  --------------------------------------------------------------------
+  !boxOriginIsCentre = false
+
+  !saddleTopU    = 0mm - 0.5 * !radius       -- 支座顶面标高（示意，约 120° 包角位置）
+  !saddleBottomU = 0mm - !radius - 1000mm    -- 支座底面标高
+  !saddleZL      = !saddleTopU - !saddleBottomU
+  !saddleZc      = (!saddleTopU + !saddleBottomU) / 2
+  !saddleYL      = !radius * 1.4             -- 横向宽度（示意）
+  !saddleXL      = 300mm                     -- 轴向厚度（示意）
+
+  do !i from 1 to (!saddleStation.size())
+
+    !st = !saddleStation[!i]
+
+    if (!saddleStation[!i].gt(!ttLength).or(!saddleStation[!i].lt(0mm))) then
+      skip
+    endif
+
+    if (!boxOriginIsCentre) then
+      -- 按中心定位
+      !boxPos = object POSITION('E' & !st & ' N0 U' & !saddleZc & ' WRT OWNER')
+    else
+      -- 按“第一个角点”定位：角点 = 中心 - (XL/2, YL/2, ZL/2)
+      !cornerE = !st - !saddleXL / 2
+      !cornerN = 0mm - !saddleYL / 2
+      !boxPos  = object POSITION('E' & !cornerE & ' N' & !cornerN & ' U' & !saddleBottomU & ' WRT OWNER')
+    endif
+
+    !!ce = !equi
+    !created = true
+    NEW BOX
+    handle any
+      !errText = !!error.text
+      !!alert.warning('鞍座创建失败: ' & !errText)
+      !created = false
+    endhandle
+
+    if (!created.not()) then
+      skip
+    endif
+
+    !saddle = !!ce
+    !saddle.position = !boxPos
+    !saddle.xlen     = !saddleXL
+    !saddle.ylen     = !saddleYL
+    !saddle.zlen     = !saddleZL
+    !saddle.name     = !tag & '-SADDLE-' & !i.string()
+    handle any
+    endhandle
+
+  enddo
+
+  --------------------------------------------------------------------
+  -- 9. 收尾：CE 回到设备上并汇报
+  --------------------------------------------------------------------
+  !!ce = !equi
+
+  !!alert.info(|已创建卧式容器 $!tag：内径 $!diameter，切线长 $!ttLength，封头高 $!headHeight，管口 $!nozzCreated 个。请校核后 savework 保存。|)
+
+  return true
+
+endfunction
+-- End of function definition for !!CreateHorizontalVessel
+
+----------------------------------------------------------------------
+-- 快捷入口（命令行直接用这个更省事）
+----------------------------------------------------------------------
+define function !!CreateHVessel()
+  !!CreateHorizontalVessel()
+endfunction
+-- End of function definition for !!CreateHVessel
